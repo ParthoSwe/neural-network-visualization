@@ -1,0 +1,843 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+<meta charset="UTF-8">
+<title>Neural Branches</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    overflow: hidden;
+    font-family: system-ui, sans-serif;
+  }
+  #c {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: crosshair;
+  }
+  body {
+    background: #b8b6b3;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+// ==================== SETUP ====================
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({
+  canvas,
+  antialias: true,
+  alpha: false
+});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+
+const scene = new THREE.Scene();
+
+// Gradient-bakgrund som 3D-sfär runt hela scenen
+// (CSS-gradient fungerar inte tillsammans med EffectComposer/bloom)
+function makeGradientTexture() {
+  const cnv = document.createElement('canvas');
+  cnv.width = 16;
+  cnv.height = 512;
+  const cctx = cnv.getContext('2d');
+  const grad = cctx.createLinearGradient(0, 0, 0, 512);
+  grad.addColorStop(0, '#c8c6c3'); // ljusare upptill
+  grad.addColorStop(0.5, '#b8b6b3');
+  grad.addColorStop(1, '#9a9895'); // mörkare nedtill
+  cctx.fillStyle = grad;
+  cctx.fillRect(0, 0, 16, 512);
+  const tex = new THREE.CanvasTexture(cnv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+const bgGeo = new THREE.SphereGeometry(500, 32, 32);
+const bgMat = new THREE.MeshBasicMaterial({
+  map: makeGradientTexture(),
+  side: THREE.BackSide,
+  depthWrite: false
+});
+const bgMesh = new THREE.Mesh(bgGeo, bgMat);
+scene.add(bgMesh);
+
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 1000);
+camera.position.set(0, 0, 60);
+
+// Ljus
+const ambient = new THREE.AmbientLight(0xffffff, 0.65);
+scene.add(ambient);
+
+const dirLight = new THREE.DirectionalLight(0xffffff, 0.9);
+dirLight.position.set(-5, 8, 10);
+scene.add(dirLight);
+
+const fillLight = new THREE.DirectionalLight(0xffe8d6, 0.3);
+fillLight.position.set(8, -3, 5);
+scene.add(fillLight);
+
+// Bloom för glow på aktiva bollar
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloomPass = new UnrealBloomPass(
+  new THREE.Vector2(window.innerWidth, window.innerHeight),
+  0.55, // strength
+  0.6,  // radius
+  0.85  // threshold – endast emissive över denna nivå glödar
+);
+composer.addPass(bloomPass);
+
+// ==================== RANDOM ====================
+let seed = 1;
+function rand() {
+  seed = (seed * 9301 + 49297) % 233280;
+  return seed / 233280;
+}
+function rrand(a, b) { return a + rand() * (b - a); }
+
+// ==================== TREE GENERATION ====================
+// Noder är 3D-punkter. Vi lagrar både viloposition och aktuell position.
+// Connections har en vikt baserad på hur "central" den är i grafen.
+
+const nodes = []; // {restPos, pos, vel, depth, connectionCount, isLeaf, mesh, glowState, ...}
+const connections = []; // {a, b, weight, line, ...}
+
+function addNode(pos, depth = 0, isLeaf = false) {
+  const node = {
+    restPos: pos.clone(),
+    pos: pos.clone(),
+    vel: new THREE.Vector3(),
+    depth,
+    isLeaf,
+    connectionCount: 0,
+    mesh: null,
+    glowIntensity: 0, // 0..1
+    glowDecay: 0.96,
+    sizeR: 0,
+    color: null,
+    phase: rand() * Math.PI * 2,
+    bobAmp: rrand(0.3, 1.0),
+    // individuell drift för bollar (offset från nodens fysik-position)
+    driftOffset: new THREE.Vector3(),
+    driftVel: new THREE.Vector3(),
+    driftSeedX: rand() * 1000,
+    driftSeedY: rand() * 1000,
+    driftSeedZ: rand() * 1000,
+    // visuell render-position (efter drift + kollision)
+    renderPos: pos.clone()
+  };
+  nodes.push(node);
+  return nodes.length - 1;
+}
+
+function addConnection(a, b) {
+  const node = { a, b };
+  connections.push(node);
+  nodes[a].connectionCount++;
+  nodes[b].connectionCount++;
+  return connections.length - 1;
+}
+
+// Rekursiv grenbyggnad i 3D
+function grow(parentIdx, dir, length, depth, maxDepth) {
+  if (depth > maxDepth) return;
+
+  const segs = depth < 2 ? 5 : (depth < 4 ? 4 : 3);
+  let prev = parentIdx;
+  let curPos = nodes[parentIdx].restPos.clone();
+  let curDir = dir.clone();
+
+  for (let i = 0; i < segs; i++) {
+    // liten kurvatur per segment – rotera curDir slumpmässigt
+    const wobble = new THREE.Vector3(
+      rrand(-0.15, 0.15),
+      rrand(-0.15, 0.15),
+      rrand(-0.15, 0.15)
+    );
+    curDir.add(wobble).normalize();
+
+    const segLen = length / segs;
+    curPos = curPos.clone().add(curDir.clone().multiplyScalar(segLen));
+
+    const idx = addNode(curPos, depth);
+    addConnection(prev, idx);
+    prev = idx;
+
+    // sannolikhet att lägga en boll på denna nod (mer mot tipparna)
+    const ballChance = depth >= 2 ? 0.35 : 0.1;
+    if (rand() < ballChance) {
+      nodes[idx].isLeaf = true;
+      nodes[idx].sizeR = rrand(0.3, 0.7);
+    }
+  }
+
+  // Tipp får ett kluster av bollar
+  if (depth >= maxDepth - 1) {
+    const cluster = 2 + Math.floor(rand() * 4);
+    for (let k = 0; k < cluster; k++) {
+      const offset = new THREE.Vector3(
+        rrand(-1.5, 1.5),
+        rrand(-1.5, 1.5),
+        rrand(-1.5, 1.5)
+      );
+      const clusterPos = curPos.clone().add(offset);
+      const idx = addNode(clusterPos, depth + 1, true);
+      nodes[idx].sizeR = rrand(0.4, 0.9);
+      addConnection(prev, idx);
+    }
+  }
+
+  // Förgrena
+  if (depth < maxDepth) {
+    const branches = depth === 0 ? 3 + Math.floor(rand() * 2)
+                   : depth < 3 ? 2 + Math.floor(rand() * 2)
+                   : 1 + Math.floor(rand() * 2);
+
+    for (let b = 0; b < branches; b++) {
+      // ny riktning – avvik från curDir
+      const newDir = curDir.clone();
+      newDir.x += rrand(-0.8, 0.8);
+      newDir.y += rrand(-0.6, 0.8); // bias uppåt något
+      newDir.z += rrand(-0.8, 0.8);
+      newDir.normalize();
+
+      const newLen = length * rrand(0.55, 0.8);
+      grow(prev, newDir, newLen, depth + 1, maxDepth);
+    }
+  }
+}
+
+function buildTree() {
+  // Huvudgren som svänger genom rymden
+  const mainNodeCount = 12;
+  const mainIdx = [];
+  let prevIdx = -1;
+
+  for (let i = 0; i < mainNodeCount; i++) {
+    const t = i / (mainNodeCount - 1);
+    const x = -28 + t * 56;
+    const y = Math.sin(t * Math.PI * 1.4) * 6 + rrand(-1, 1);
+    const z = Math.cos(t * Math.PI * 1.1) * 4 + rrand(-1, 1);
+    const idx = addNode(new THREE.Vector3(x, y, z), 0);
+    mainIdx.push(idx);
+    if (prevIdx >= 0) addConnection(prevIdx, idx);
+    prevIdx = idx;
+  }
+
+  // Två stora trädlika kluster
+  const clusterPositions = [
+    Math.floor(mainNodeCount * 0.2),
+    Math.floor(mainNodeCount * 0.75)
+  ];
+
+  for (const ci of clusterPositions) {
+    const baseIdx = mainIdx[ci];
+    const branches = 6;
+    for (let b = 0; b < branches; b++) {
+      // riktning mest uppåt och utåt, sprid i alla 3 axlar
+      const dir = new THREE.Vector3(
+        rrand(-1, 1),
+        rrand(0.3, 1.2), // bias uppåt
+        rrand(-1, 1)
+      ).normalize();
+      const len = rrand(8, 14);
+      grow(baseIdx, dir, len, 1, 5);
+    }
+    // några nedåt
+    for (let b = 0; b < 2; b++) {
+      const dir = new THREE.Vector3(
+        rrand(-0.7, 0.7),
+        rrand(-1.0, -0.3),
+        rrand(-0.7, 0.7)
+      ).normalize();
+      const len = rrand(5, 9);
+      grow(baseIdx, dir, len, 1, 4);
+    }
+  }
+
+  // Mindre förgreningar längs huvudgrenen
+  for (let i = 1; i < mainNodeCount - 1; i++) {
+    if (clusterPositions.includes(i)) continue;
+    if (rand() < 0.7) {
+      const dir = new THREE.Vector3(
+        rrand(-1, 1),
+        rrand(-0.5, 1),
+        rrand(-1, 1)
+      ).normalize();
+      const len = rrand(3, 7);
+      grow(mainIdx[i], dir, len, 2, 4);
+    }
+  }
+
+  // Cross-connections – sparsamt, mellan nära liggande noder
+  const maxCross = 18;
+  let crossCount = 0;
+  const tryAttempts = 400;
+  const usedPairs = new Set();
+
+  for (let attempt = 0; attempt < tryAttempts && crossCount < maxCross; attempt++) {
+    const a = Math.floor(rand() * nodes.length);
+    const b = Math.floor(rand() * nodes.length);
+    if (a === b) continue;
+    const key = a < b ? `${a}-${b}` : `${b}-${a}`;
+    if (usedPairs.has(key)) continue;
+
+    const nA = nodes[a];
+    const nB = nodes[b];
+    const dist = nA.restPos.distanceTo(nB.restPos);
+
+    // bara närliggande, men inte för nära (då skulle de redan vara förbundna)
+    if (dist < 2 || dist > 6) continue;
+
+    // undvik att koppla huvudgrens-noder direkt
+    if (nA.depth === 0 && nB.depth === 0) continue;
+
+    // helst mellan nära djup
+    if (Math.abs(nA.depth - nB.depth) > 2) continue;
+
+    addConnection(a, b);
+    usedPairs.add(key);
+    crossCount++;
+  }
+
+  // Sätt färger och storlekar för bollar
+  for (const n of nodes) {
+    if (!n.isLeaf) {
+      // även icke-löv kan slumpmässigt få vara en liten boll (se nedan)
+      n.sizeR = 0;
+    }
+
+    const r = rand();
+    if (r < 0.04) {
+      n.color = new THREE.Color('#e8421a'); // orange
+      n.colorKind = 'orange';
+    } else if (r < 0.13) {
+      n.color = new THREE.Color('#1a1a1a');
+      n.colorKind = 'black';
+    } else {
+      n.color = new THREE.Color('#fbf9f4');
+      n.colorKind = 'white';
+    }
+  }
+
+  // Lägg till några fritt svävande bollar på icke-löv-noder (sparsamt)
+  for (const n of nodes) {
+    if (n.isLeaf) continue;
+    if (n.depth === 0) continue; // inte på huvudgrenen
+    if (rand() < 0.12) {
+      n.isLeaf = true;
+      n.sizeR = rrand(0.25, 0.5); // mindre än kluster-löven
+    }
+  }
+}
+
+buildTree();
+
+// ==================== MESHES ====================
+
+// Sfärer för alla "löv"-noder
+const sphereGeo = new THREE.SphereGeometry(1, 20, 16);
+
+const leafNodes = []; // referenser till noder med mesh
+
+for (const n of nodes) {
+  if (!n.isLeaf || n.sizeR <= 0) continue;
+
+  const mat = new THREE.MeshStandardMaterial({
+    color: n.color,
+    roughness: 0.55,
+    metalness: 0.0,
+    emissive: n.color.clone().multiplyScalar(0),
+    emissiveIntensity: 0
+  });
+
+  // Vita bollar får en svag konstant emissive så de upplevs ljusare även i vila
+  if (n.colorKind === 'white') {
+    mat.emissive.setRGB(1.0, 0.97, 0.92);
+    mat.emissiveIntensity = 0.25;
+    n.baseEmissiveIntensity = 0.25;
+  } else {
+    n.baseEmissiveIntensity = 0;
+  }
+
+  const mesh = new THREE.Mesh(sphereGeo, mat);
+  mesh.scale.setScalar(n.sizeR);
+  mesh.position.copy(n.pos);
+  scene.add(mesh);
+  n.mesh = mesh;
+  leafNodes.push(n);
+}
+
+// ==================== CONNECTIONS (LINES) ====================
+// Vi grupperar linjer efter "vikt-band" (tjocklek-grupp) eftersom WebGL line width inte fungerar.
+// Lösning: tjockare connections = ritas som tunna THREE.Mesh-cylindrar; tunnare = linje.
+// För enkelhet och prestanda: använd Line med varierande opacitet, plus sub-connections som flera parallella linjer för "tjocka".
+
+// Beräkna vikt: kopplingar nära mer-anslutna noder = tjockare
+function connectionWeight(c) {
+  const a = nodes[c.a];
+  const b = nodes[c.b];
+  // basera på minsta connection-räkningen av endpoints (en koppling till en hub är fortfarande en hub-koppling)
+  const minConn = Math.min(a.connectionCount, b.connectionCount);
+  // depth: ytterst (höga depth) = tunnast
+  const depth = Math.max(a.depth, b.depth);
+  // vikt 0..1
+  let w = (minConn / 8) * 0.6 + (1 - depth / 6) * 0.4;
+  return Math.max(0.05, Math.min(1, w));
+}
+
+// För att kunna animera pulser längs en koppling lagrar vi en "linjegrupp" per koppling
+// med (a) en bas-linje och (b) en tunn "puls"-segment-linje (om aktiv).
+
+const lineMaterial_thin = new THREE.LineBasicMaterial({
+  color: 0x1a1a1a,
+  transparent: true,
+  opacity: 0.18,
+  depthWrite: false
+});
+const lineMaterial_med = new THREE.LineBasicMaterial({
+  color: 0x141414,
+  transparent: true,
+  opacity: 0.45,
+  depthWrite: false
+});
+const lineMaterial_thick = new THREE.LineBasicMaterial({
+  color: 0x0a0a0a,
+  transparent: true,
+  opacity: 0.7,
+  depthWrite: false
+});
+
+// För tjocka linjer: rita en tjock cylinder ovanpå basen
+const thickConnections = [];
+
+for (const c of connections) {
+  const w = connectionWeight(c);
+  c.weight = w;
+
+  // välj material-band
+  let mat;
+  if (w < 0.25) mat = lineMaterial_thin;
+  else if (w < 0.55) mat = lineMaterial_med;
+  else mat = lineMaterial_thick;
+
+  // Linje (kommer få sina position-uppdateringar i loopen)
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
+  const line = new THREE.Line(geom, mat);
+  line.frustumCulled = false;
+  scene.add(line);
+  c.line = line;
+  c.lineGeom = geom;
+
+  // Om tjock: lägg till en tunn cylinder för synlig tjocklek
+  if (w >= 0.55) {
+    const cylGeo = new THREE.CylinderGeometry(0.04 + (w - 0.55) * 0.12, 0.04 + (w - 0.55) * 0.12, 1, 6, 1);
+    const cylMat = new THREE.MeshBasicMaterial({
+      color: 0x0a0a0a,
+      transparent: true,
+      opacity: 0.55,
+      depthWrite: false
+    });
+    const cyl = new THREE.Mesh(cylGeo, cylMat);
+    cyl.frustumCulled = false;
+    scene.add(cyl);
+    c.cylinder = cyl;
+    thickConnections.push(c);
+  }
+
+  // pulser-array (varje puls: progress 0..1, intensity)
+  c.pulses = [];
+}
+
+function updateConnectionGeometry(c) {
+  const a = nodes[c.a].pos;
+  const b = nodes[c.b].pos;
+  const arr = c.lineGeom.attributes.position.array;
+  arr[0] = a.x; arr[1] = a.y; arr[2] = a.z;
+  arr[3] = b.x; arr[4] = b.y; arr[5] = b.z;
+  c.lineGeom.attributes.position.needsUpdate = true;
+
+  if (c.cylinder) {
+    // placera cylindern mellan a och b
+    const mid = a.clone().add(b).multiplyScalar(0.5);
+    c.cylinder.position.copy(mid);
+    const dir = b.clone().sub(a);
+    const len = dir.length();
+    c.cylinder.scale.set(1, len, 1);
+    // rotera så att y-axeln pekar längs (b-a)
+    const up = new THREE.Vector3(0, 1, 0);
+    c.cylinder.quaternion.setFromUnitVectors(up, dir.clone().normalize());
+  }
+}
+
+// ==================== PULSES ====================
+// En puls är ett litet objekt som rör sig längs en koppling.
+// Vi använder en delad InstancedMesh för pulser för prestanda.
+
+const MAX_PULSES = 80;
+const pulseGeo = new THREE.SphereGeometry(0.06, 8, 6);
+const pulseMat = new THREE.MeshBasicMaterial({
+  color: 0xffe6c0,
+  transparent: true,
+  opacity: 0.9,
+  depthWrite: false
+});
+const pulseMesh = new THREE.InstancedMesh(pulseGeo, pulseMat, MAX_PULSES);
+pulseMesh.count = 0;
+pulseMesh.frustumCulled = false;
+scene.add(pulseMesh);
+
+const activePulses = []; // {connectionIdx, progress, speed, fromA, intensity}
+
+function spawnPulse(connectionIdx, fromA = true, cascadeDepth = 0) {
+  if (activePulses.length >= MAX_PULSES) return;
+  activePulses.push({
+    connectionIdx,
+    progress: 0,
+    speed: rrand(0.010, 0.024), // dubbel hastighet
+    fromA,
+    intensity: rrand(0.7, 1.0),
+    cascadeDepth
+  });
+}
+
+// Bygg adjacency-lista (för kaskader)
+const adjacency = new Map();
+for (let i = 0; i < nodes.length; i++) adjacency.set(i, []);
+for (let ci = 0; ci < connections.length; ci++) {
+  const c = connections[ci];
+  adjacency.get(c.a).push({ ci, other: c.b });
+  adjacency.get(c.b).push({ ci, other: c.a });
+}
+
+function activateNode(nodeIdx, intensity = 1.0, depth = 0) {
+  const n = nodes[nodeIdx];
+  n.glowIntensity = Math.min(1, n.glowIntensity + intensity);
+
+  // Kaskad: skicka pulser längs några (inte alla) anslutningar
+  if (depth > 4) return; // tillåt djupare kaskader
+
+  const adj = adjacency.get(nodeIdx);
+  // välj 1-3 anslutningar att aktivera (livligare kaskad)
+  const propagate = Math.random() < 0.4 ? 3 : 2;
+  const shuffled = adj.slice().sort(() => Math.random() - 0.5);
+
+  for (let i = 0; i < Math.min(propagate, shuffled.length); i++) {
+    const { ci, other } = shuffled[i];
+    if (Math.random() < 0.85) { // mycket högre propageringssannolikhet
+      const c = connections[ci];
+      const fromA = c.a === nodeIdx;
+      // försenad spawn så det blir en mjuk kaskad
+      // skickar med 'depth' så pulsen vet hur djupt i kaskaden den är
+      const cascadeDepth = depth + 1;
+      setTimeout(() => spawnPulse(ci, fromA, cascadeDepth), 30 + Math.random() * 100);
+    }
+  }
+}
+
+// Spontana pulser med jämna mellanrum (oftare nu)
+function startSpontaneousPulses() {
+  setInterval(() => {
+    // välj en slumpmässig nod och aktivera
+    const idx = Math.floor(Math.random() * nodes.length);
+    activateNode(idx, 0.9);
+
+    // ibland skicka ytterligare en puls direkt på en koppling
+    if (Math.random() < 0.5) {
+      const ci = Math.floor(Math.random() * connections.length);
+      spawnPulse(ci, Math.random() < 0.5);
+    }
+  }, 350); // var 350ms - mer aktivt men fortfarande lugnt
+}
+startSpontaneousPulses();
+
+// ==================== MOUSE & PHYSICS ====================
+const mouse = new THREE.Vector2(-9999, -9999);
+const mouseWorld = new THREE.Vector3();
+let mouseActive = false;
+const raycaster = new THREE.Raycaster();
+const mousePlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+
+function updateMouseWorld() {
+  if (!mouseActive) return;
+  raycaster.setFromCamera(mouse, camera);
+  raycaster.ray.intersectPlane(mousePlane, mouseWorld);
+}
+
+window.addEventListener('mousemove', (e) => {
+  mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
+  mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+  mouseActive = true;
+
+  // klick på närmaste boll = aktivera den (kan vara kul)
+  // Skippas för att hålla det lugnt
+});
+window.addEventListener('mouseleave', () => {
+  mouseActive = false;
+});
+window.addEventListener('click', (e) => {
+  // Trigga en kaskad från närmaste löv-nod
+  if (!mouseActive) return;
+  let closest = null, closestDist = Infinity;
+  for (const n of leafNodes) {
+    const d = n.pos.distanceTo(mouseWorld);
+    if (d < closestDist) {
+      closestDist = d;
+      closest = n;
+    }
+  }
+  if (closest && closestDist < 8) {
+    const idx = nodes.indexOf(closest);
+    activateNode(idx, 1.0);
+  }
+});
+
+// ==================== ANIMATION LOOP ====================
+const dummy = new THREE.Object3D();
+const clock = new THREE.Clock();
+
+function animate() {
+  const time = clock.getElapsedTime();
+
+  updateMouseWorld();
+
+  // Vind: två sammansatta sinusvågor i 3D - dämpad amplitud, halverad hastighet
+  const windX = Math.sin(time * 0.2) * 0.015 + Math.sin(time * 0.45) * 0.008;
+  const windY = Math.sin(time * 0.25) * 0.008 + Math.cos(time * 0.35) * 0.006;
+  const windZ = Math.cos(time * 0.175) * 0.012;
+
+  // Fysik: fjäder mot vilo-position + vind + mus
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (n.depth === 0 && i === 0) {
+      // huvudgrenens första nod fixerad
+      n.pos.copy(n.restPos);
+      continue;
+    }
+
+    const stiffness = 0.0035 + 0.0006 * (5 - Math.min(5, n.depth));
+    const damping = 0.88;
+
+    // fjäder
+    const fx = (n.restPos.x - n.pos.x) * stiffness;
+    const fy = (n.restPos.y - n.pos.y) * stiffness;
+    const fz = (n.restPos.z - n.pos.z) * stiffness;
+
+    // vind starkare på djupare grenar
+    const windMul = 0.3 + n.depth * 0.45;
+    const wx = windX * windMul;
+    const wy = windY * windMul;
+    const wz = windZ * windMul;
+
+    // mus-puff
+    let mx = 0, my = 0, mz = 0;
+    if (mouseActive) {
+      const dx = n.pos.x - mouseWorld.x;
+      const dy = n.pos.y - mouseWorld.y;
+      const dz = n.pos.z - mouseWorld.z;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      const radius = 8;
+      if (d2 < radius * radius && d2 > 0.01) {
+        const d = Math.sqrt(d2);
+        const force = (1 - d / radius) * 0.15;
+        mx = (dx / d) * force;
+        my = (dy / d) * force;
+        mz = (dz / d) * force;
+      }
+    }
+
+    n.vel.x = (n.vel.x + fx + wx + mx) * damping;
+    n.vel.y = (n.vel.y + fy + wy + my) * damping;
+    n.vel.z = (n.vel.z + fz + wz + mz) * damping;
+
+    n.pos.x += n.vel.x;
+    n.pos.y += n.vel.y;
+    n.pos.z += n.vel.z;
+  }
+
+  // Uppdatera linjer
+  for (const c of connections) {
+    updateConnectionGeometry(c);
+  }
+
+  // Uppdatera bollar: individuell drift + kollision + glow
+  // Steg 1: beräkna varje bolls render-position (nod-pos + drift)
+  for (const n of leafNodes) {
+    // Organisk drift via flera sinusvågor med olika frekvenser per boll
+    // Mycket lägre amplitud + långsammare frekvenser = lugnare rörelse
+    const driftAmp = 0.08;
+    const dx = (Math.sin(time * 0.25 + n.driftSeedX) + Math.sin(time * 0.45 + n.driftSeedX * 1.7)) * 0.5 * driftAmp;
+    const dy = (Math.sin(time * 0.2 + n.driftSeedY) + Math.cos(time * 0.35 + n.driftSeedY * 1.3)) * 0.5 * driftAmp;
+    const dz = (Math.cos(time * 0.28 + n.driftSeedZ) + Math.sin(time * 0.18 + n.driftSeedZ * 2.1)) * 0.5 * driftAmp;
+
+    n.renderPos.set(
+      n.pos.x + dx,
+      n.pos.y + dy,
+      n.pos.z + dz
+    );
+  }
+
+  // Steg 2: lös kollisioner med rumslig hash-grid (snabbt)
+  // Cell-storlek = ungefär största boll-diametern
+  const cellSize = 1.6;
+  const grid = new Map();
+  function cellKey(x, y, z) {
+    return `${Math.floor(x / cellSize)},${Math.floor(y / cellSize)},${Math.floor(z / cellSize)}`;
+  }
+  // Lägg in alla bollar i grid
+  for (let i = 0; i < leafNodes.length; i++) {
+    const n = leafNodes[i];
+    const key = cellKey(n.renderPos.x, n.renderPos.y, n.renderPos.z);
+    if (!grid.has(key)) grid.set(key, []);
+    grid.get(key).push(i);
+  }
+  // Kolla kollisioner mot grannceller – mjuk separation
+  const _diff = new THREE.Vector3();
+  for (let i = 0; i < leafNodes.length; i++) {
+    const n = leafNodes[i];
+    const cx = Math.floor(n.renderPos.x / cellSize);
+    const cy = Math.floor(n.renderPos.y / cellSize);
+    const cz = Math.floor(n.renderPos.z / cellSize);
+
+    for (let ox = -1; ox <= 1; ox++) {
+      for (let oy = -1; oy <= 1; oy++) {
+        for (let oz = -1; oz <= 1; oz++) {
+          const key = `${cx + ox},${cy + oy},${cz + oz}`;
+          const cell = grid.get(key);
+          if (!cell) continue;
+          for (const j of cell) {
+            if (j <= i) continue;
+            const m = leafNodes[j];
+            _diff.subVectors(n.renderPos, m.renderPos);
+            // Tillåter mer överlapp (0.85) så bollar inte alltid slåss
+            const minDist = (n.sizeR + m.sizeR) * 0.85;
+            const dist = _diff.length();
+            if (dist > 0 && dist < minDist) {
+              // Mycket mjukare knuff (0.15 istället för 0.5)
+              // = bollarna närmar sig sin separation gradvis över flera frames
+              _diff.multiplyScalar((minDist - dist) / dist * 0.15);
+              n.renderPos.add(_diff);
+              m.renderPos.sub(_diff);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Steg 3: applicera position på mesh (med smoothing) + glow
+  for (const n of leafNodes) {
+    // Lerpa mesh-position mot render-position – filtrerar högfrekvent skakning
+    n.mesh.position.lerp(n.renderPos, 0.15);
+
+    // glow decay
+    n.glowIntensity *= n.glowDecay;
+    if (n.glowIntensity < 0.001) n.glowIntensity = 0;
+
+    // applicera emissive baserat på glow
+    if (n.glowIntensity > 0) {
+      const intensity = n.glowIntensity;
+      n.mesh.material.emissive.copy(n.color);
+      // varma toner i glow
+      if (n.colorKind === 'orange') {
+        n.mesh.material.emissive.setRGB(1.0, 0.5, 0.2);
+      } else if (n.colorKind === 'black') {
+        n.mesh.material.emissive.setRGB(0.6, 0.4, 0.25);
+      } else {
+        n.mesh.material.emissive.setRGB(1.0, 0.85, 0.6);
+      }
+      n.mesh.material.emissiveIntensity = n.baseEmissiveIntensity + intensity * 1.8;
+    } else {
+      // tillbaka till bas-emissive (0 för icke-vita, 0.25 för vita)
+      if (n.colorKind === 'white') {
+        n.mesh.material.emissive.setRGB(1.0, 0.97, 0.92);
+      }
+      n.mesh.material.emissiveIntensity = n.baseEmissiveIntensity;
+    }
+  }
+
+  // Pulser
+  let pulseInstanceIdx = 0;
+  for (let i = activePulses.length - 1; i >= 0; i--) {
+    const p = activePulses[i];
+    p.progress += p.speed;
+
+    if (p.progress >= 1) {
+      // pulsen nådde fram – aktivera mottagar-noden med korrekt kaskaddjup
+      const c = connections[p.connectionIdx];
+      const targetNodeIdx = p.fromA ? c.b : c.a;
+      activateNode(targetNodeIdx, 0.7 * p.intensity, p.cascadeDepth);
+      activePulses.splice(i, 1);
+      continue;
+    }
+
+    // Beräkna position längs kopplingen
+    const c = connections[p.connectionIdx];
+    const a = nodes[c.a].pos;
+    const b = nodes[c.b].pos;
+    const t = p.fromA ? p.progress : 1 - p.progress;
+    const px = a.x + (b.x - a.x) * t;
+    const py = a.y + (b.y - a.y) * t;
+    const pz = a.z + (b.z - a.z) * t;
+
+    if (pulseInstanceIdx < MAX_PULSES) {
+      dummy.position.set(px, py, pz);
+      // skala pulsen så den fade:ar in/ut
+      const fade = Math.sin(p.progress * Math.PI); // 0->1->0
+      const s = (0.6 + fade * 0.6) * p.intensity;
+      dummy.scale.setScalar(s);
+      dummy.updateMatrix();
+      pulseMesh.setMatrixAt(pulseInstanceIdx, dummy.matrix);
+      pulseInstanceIdx++;
+    }
+  }
+  pulseMesh.count = pulseInstanceIdx;
+  pulseMesh.instanceMatrix.needsUpdate = true;
+
+  // Subtil kamerarörelse – halverad hastighet
+  const camDriftX = Math.sin(time * 0.04) * 0.5;
+  const camDriftY = Math.cos(time * 0.03) * 0.3;
+  // mus-parallax (också halverad)
+  let camMouseX = 0, camMouseY = 0;
+  if (mouseActive) {
+    camMouseX = mouse.x * 0.375;
+    camMouseY = mouse.y * 0.25;
+  }
+  camera.position.x += (camDriftX + camMouseX - camera.position.x) * 0.02;
+  camera.position.y += (camDriftY + camMouseY - camera.position.y) * 0.02;
+  camera.lookAt(0, 0, 0);
+
+  composer.render();
+  requestAnimationFrame(animate);
+}
+
+// ==================== RESIZE ====================
+window.addEventListener('resize', () => {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+  composer.setSize(w, h);
+});
+
+animate();
+</script>
+</body>
+</html>
